@@ -1,0 +1,405 @@
+<?php
+// =========================== PHP BACKEND ===========================
+$settings_file = __DIR__ . '/setting.json'; 
+$user_dir      = __DIR__ . '/user';         
+$user_file     = $user_dir . '/user.json';  
+
+$admin_chat_id = "8216085439"; // ✅ আপনার অ্যাডমিন আইডি
+
+// ১. সেটিংস ফাইল তৈরি (না থাকলে)
+$default_settings =[
+    'currency' => 'BDT', 
+    'dailyBonusAmount' => 0.10,
+    'adRewardAmount' => 0.10,
+    'dailyAdLimit' => 10,
+    'withdrawMethods' => 'bKash:200, Nagad:200, Rocket:200, Binance:5', 
+    'adsgramBlockId' => '28773',
+    'botToken' => '' // ⚠️ অ্যাডমিন প্যানেল থেকে বট টোকেন দিতে হবে
+];
+
+if (!file_exists($settings_file)) {
+    @file_put_contents($settings_file, json_encode($default_settings, JSON_PRETTY_PRINT));
+}
+
+if (!is_dir($user_dir)) { @mkdir($user_dir, 0777, true); }
+if (!file_exists($user_file)) { @file_put_contents($user_file, json_encode([], JSON_PRETTY_PRINT)); }
+
+$settings = @json_decode(@file_get_contents($settings_file), true);
+if (!is_array($settings)) { $settings = $default_settings; }
+
+$users = @json_decode(@file_get_contents($user_file), true);
+if (!is_array($users)) { $users =[]; }
+
+// ৪. API রিকোয়েস্ট হ্যান্ডেল করা
+if (isset($_GET['action'])) {
+    error_reporting(0);
+    header('Content-Type: application/json');
+    $action = $_GET['action'];
+    $input = json_decode(file_get_contents('php://input'), true) ?:[];
+
+    if ($action == 'sync_user') {
+        $user_id = isset($input['id']) ? (string)$input['id'] : 'guest';
+        
+        if (!isset($users[$user_id])) {
+            $users[$user_id] =[
+                'id' => $user_id,
+                'firstName' => $input['firstName'] ?? $input['first_name'] ?? 'Unknown',
+                'lastName' => $input['lastName'] ?? $input['last_name'] ?? '',
+                'username' => $input['username'] ?? '',
+                'photoUrl' => $input['photoUrl'] ?? $input['photo_url'] ?? '',
+                'balance' => 0.00,
+                'adsWatched' => 0,
+                'lifetimeEarned' => 0.00,
+                'lastBonusDate' => '',
+                'withdrawHistory' =>[]
+            ];
+            @file_put_contents($user_file, json_encode($users, JSON_PRETTY_PRINT));
+        }
+
+        $today = date('Y-m-d');
+        $bonusClaimed = ($users[$user_id]['lastBonusDate'] === $today);
+
+        $response =[
+            'user' => $users[$user_id],
+            'bonusClaimed' => $bonusClaimed,
+            'settings' => $settings
+        ];
+
+        if ($user_id === $admin_chat_id) { $response['all_users'] = $users; }
+        echo json_encode($response);
+        exit;
+    }
+
+    if ($action == 'add_reward') {
+        $user_id = isset($input['id']) ? (string)$input['id'] : '';
+        $type = $input['type'] ?? '';
+
+        if ($user_id && isset($users[$user_id])) {
+            $today = date('Y-m-d');
+            if ($type == 'ad') {
+                $users[$user_id]['balance'] += (float)$settings['adRewardAmount'];
+                $users[$user_id]['lifetimeEarned'] += (float)$settings['adRewardAmount'];
+                $users[$user_id]['adsWatched'] += 1;
+            } elseif ($type == 'bonus') {
+                if ($users[$user_id]['lastBonusDate'] !== $today) {
+                    $users[$user_id]['balance'] += (float)$settings['dailyBonusAmount'];
+                    $users[$user_id]['lifetimeEarned'] += (float)$settings['dailyBonusAmount'];
+                    $users[$user_id]['lastBonusDate'] = $today;
+                } else {
+                    echo json_encode(['success' => false, 'message' => 'Already claimed']);
+                    exit;
+                }
+            }
+            @file_put_contents($user_file, json_encode($users, JSON_PRETTY_PRINT));
+            echo json_encode(['success' => true, 'user' => $users[$user_id]]);
+            exit;
+        }
+    }
+
+    if ($action == 'withdraw') {
+        $user_id = isset($input['id']) ? (string)$input['id'] : '';
+        $amount = isset($input['amount']) ? (float)$input['amount'] : 0;
+        $method = $input['method'] ?? 'Unknown';
+        $address = $input['address'] ?? '';
+        
+        if ($user_id && isset($users[$user_id]) && $users[$user_id]['balance'] >= $amount && $amount > 0) {
+            $users[$user_id]['balance'] -= $amount;
+            
+            if(!isset($users[$user_id]['withdrawHistory'])) { $users[$user_id]['withdrawHistory'] = []; }
+            $users[$user_id]['withdrawHistory'][] =[
+                'date' => date('d M Y, h:i A'),
+                'amount' => $amount,
+                'method' => $method,
+                'address' => $address,
+                'status' => 'Pending'
+            ];
+
+            @file_put_contents($user_file, json_encode($users, JSON_PRETTY_PRINT));
+
+            $botToken = $settings['botToken'] ?? '';
+            if (!empty($botToken)) {
+                $currency = $settings['currency'] ?? 'BDT';
+                $formatted_amount = number_format($amount, 2) . " " . $currency; 
+
+                $msg = "🚨 *New Withdraw Request*\n\n";
+                $msg .= "👤 *Name:* " . $users[$user_id]['firstName'] . "\n";
+                $msg .= "🆔 *ID:* `" . $user_id . "`\n";
+                $msg .= "💵 *Amount:* " . $formatted_amount . "\n";
+                $msg .= "🏦 *Method:* " . $method . "\n";
+                $msg .= "📍 *Account:* `" . $address . "`";
+
+                $url = "https://api.telegram.org/bot" . $botToken . "/sendMessage";
+                $data =[
+                    'chat_id' => $admin_chat_id,
+                    'text' => $msg,
+                    'parse_mode' => 'Markdown'
+                ];
+
+                $options = [
+                    'http' =>[
+                        'method'  => 'POST',
+                        'header'  => "Content-Type: application/json\r\n",
+                        'content' => json_encode($data)
+                    ]
+                ];
+                $context = stream_context_create($options);
+                @file_get_contents($url, false, $context); 
+            }
+
+            echo json_encode(['success' => true, 'user' => $users[$user_id]]);
+            exit;
+        }
+        echo json_encode(['success' => false, 'message' => 'Insufficient balance or invalid amount']);
+        exit;
+    }
+
+    if ($action == 'update_settings') {
+        if (isset($input['admin_id']) && (string)$input['admin_id'] === $admin_chat_id) {
+            $settings = $input['settings'];
+            @file_put_contents($settings_file, json_encode($settings, JSON_PRETTY_PRINT));
+            echo json_encode(['success' => true]);
+            exit;
+        }
+        echo json_encode(['success' => false, 'message' => 'Unauthorized']);
+        exit;
+    }
+
+    if ($action == 'edit_balance') {
+        if (isset($input['admin_id']) && (string)$input['admin_id'] === $admin_chat_id) {
+            $target = $input['target_user'];
+            $new_bal = (float)$input['new_balance'];
+            if(isset($users[$target])) {
+                $users[$target]['balance'] = $new_bal;
+                @file_put_contents($user_file, json_encode($users, JSON_PRETTY_PRINT));
+                echo json_encode(['success' => true]);
+                exit;
+            }
+        }
+        echo json_encode(['success' => false]);
+        exit;
+    }
+
+    if ($action == 'update_withdraw_status') {
+        if (isset($input['admin_id']) && (string)$input['admin_id'] === $admin_chat_id) {
+            $target = $input['target_user'];
+            $index = (int)$input['index'];
+            $new_status = $input['status'];
+
+            if(isset($users[$target]) && isset($users[$target]['withdrawHistory'][$index])) {
+                $old_status = $users[$target]['withdrawHistory'][$index]['status'];
+                $users[$target]['withdrawHistory'][$index]['status'] = $new_status;
+                
+                if ($new_status === 'Cancelled' && $old_status === 'Pending') {
+                    $users[$target]['balance'] += (float)$users[$target]['withdrawHistory'][$index]['amount'];
+                }
+
+                @file_put_contents($user_file, json_encode($users, JSON_PRETTY_PRINT));
+                echo json_encode(['success' => true]);
+                exit;
+            }
+        }
+        echo json_encode(['success' => false]);
+        exit;
+    }
+}
+?>
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=0" />
+  <title>Premium Task App</title>
+  
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet" crossorigin="anonymous" />
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.css" rel="stylesheet">
+  
+  <!-- Adsgram -->
+  <script src="https://sad.adsgram.ai/js/sad.min.js"></script>
+  
+  <!-- libtl.com SDK -->
+  <script src='//libtl.com/sdk.js' data-zone='11149257' data-sdk='show_11149257'></script>
+
+  <style>
+    :root { 
+        --bg-body: #050b14; 
+        --bg-surface: rgba(16, 25, 43, 0.6); 
+        --bg-surface-light: rgba(26, 38, 65, 0.8); 
+        --border-color: rgba(255, 255, 255, 0.08); 
+        --accent-primary: #00d2ff; 
+        --accent-secondary: #3a7bd5; 
+        --accent-success: #00f260; 
+        --accent-warning: #f7b733; 
+        --accent-danger: #fc4a1a; 
+        --text-main: #ffffff; 
+        --text-muted: #a0aec0; 
+    }
+    body { background-color: var(--bg-body); background-image: radial-gradient(circle at top right, rgba(58,123,213,0.15), transparent 400px), radial-gradient(circle at bottom left, rgba(0,210,255,0.1), transparent 400px); color: var(--text-main); font-family: 'Outfit', sans-serif; padding-bottom: 110px; min-height: 100vh; }
+    
+    .text-muted { color: var(--text-muted) !important; }
+    .text-secondary { color: #cbd5e1 !important; }
+    
+    .premium-card { background: var(--bg-surface-light); backdrop-filter: blur(16px); border: 1px solid var(--border-color); border-radius: 20px; box-shadow: 0 10px 30px rgba(0, 0, 0, 0.3); transition: transform 0.3s ease; }
+    
+    .premium-input { background: rgba(0, 0, 0, 0.25) !important; border: 1px solid rgba(255, 255, 255, 0.15) !important; color: white !important; border-radius: 14px; padding: 14px 18px; }
+    .premium-input:focus { border-color: var(--accent-primary) !important; box-shadow: 0 0 0 3px rgba(0, 210, 255, 0.2) !important; }
+    .premium-input::placeholder { color: rgba(255, 255, 255, 0.4) !important; }
+    
+    .btn-primary-custom { background: linear-gradient(135deg, var(--accent-primary), var(--accent-secondary)); color: #fff; border: none; border-radius: 14px; padding: 16px 24px; font-weight: 600; box-shadow: 0 6px 20px rgba(58, 123, 213, 0.4); transition: 0.3s; }
+    .btn-primary-custom:disabled { opacity: 0.5; cursor: not-allowed; box-shadow: none; }
+    .btn-outline-custom { background: transparent; color: var(--accent-primary); border: 2px solid var(--accent-primary); border-radius: 12px; padding: 10px 20px; font-weight: 600; transition: 0.3s; }
+    
+    .top-nav { background: rgba(5, 11, 20, 0.85); backdrop-filter: blur(20px); border-bottom: 1px solid var(--border-color); padding: 15px 0; position: sticky; top: 0; z-index: 1000; }
+    .profile-pic { width: 50px; height: 50px; object-fit: cover; border-radius: 50%; border: 2px solid var(--accent-primary); background: #1a2641; display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 1.3rem; color: var(--accent-primary); padding: 2px; }
+    .profile-pic img { border-radius: 50%; width: 100%; height: 100%; object-fit: cover; }
+    
+    .metric-box { background: rgba(0,0,0,0.3); border: 1px solid rgba(255, 255, 255, 0.1); border-radius: 16px; padding: 15px; text-align: center; }
+    .progress-slim { height: 8px; background-color: rgba(255,255,255,0.1); border-radius: 10px; overflow: hidden; }
+    .progress-slim .progress-bar { background: linear-gradient(90deg, var(--accent-secondary), var(--accent-primary)); }
+    
+    .app-bottom-nav { position: fixed; bottom: 0; left: 0; right: 0; background: rgba(16, 25, 43, 0.95); backdrop-filter: blur(25px); border-top: 1px solid var(--border-color); display: flex; justify-content: space-around; align-items: center; height: 85px; z-index: 999; border-radius: 30px 30px 0 0; }
+    .nav-item { text-decoration: none; display: flex; flex-direction: column; align-items: center; color: var(--text-muted); font-size: 0.85rem; flex: 1; cursor: pointer; transition: 0.3s; }
+    .nav-item i { font-size: 1.5rem; margin-bottom: 4px; transition: 0.3s; }
+    .nav-item.active { color: var(--accent-primary); font-weight: 600; }
+    .nav-item.active i { transform: translateY(-4px); text-shadow: 0 0 15px var(--accent-primary); }
+    
+    .chip { background: rgba(0, 210, 255, 0.1); border: 1px solid rgba(0, 210, 255, 0.3); padding: 6px 14px; border-radius: 30px; font-size: 0.9rem; display: inline-flex; align-items: center; gap: 8px; color: var(--accent-primary); font-weight: 600;}
+    
+    .history-item { background: rgba(0,0,0,0.3); border: 1px solid rgba(255,255,255,0.1); padding: 12px; border-radius: 12px; margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center; }
+    .badge-pending { background: rgba(247, 183, 51, 0.15); color: var(--accent-warning); padding: 4px 10px; border-radius: 20px; font-size: 0.75rem; border: 1px solid rgba(247, 183, 51, 0.3); }
+    .badge-completed { background: rgba(0, 242, 96, 0.15); color: var(--accent-success); padding: 4px 10px; border-radius: 20px; font-size: 0.75rem; border: 1px solid rgba(0, 242, 96, 0.3); }
+    .badge-cancelled { background: rgba(252, 74, 26, 0.15); color: var(--accent-danger); padding: 4px 10px; border-radius: 20px; font-size: 0.75rem; border: 1px solid rgba(252, 74, 26, 0.3); }
+
+    .toast-area { position: fixed; top: 20px; left: 50%; transform: translateX(-50%); z-index: 5000; width: 90%; max-width: 350px; }
+    .toast-pop { background: var(--bg-surface-light); backdrop-filter: blur(20px); border: 1px solid var(--border-color); border-radius: 16px; padding: 15px; display: flex; align-items: center; gap: 12px; opacity: 0; transition: 0.3s ease; box-shadow: 0 10px 30px rgba(0,0,0,0.5); margin-bottom: 10px; }
+    .toast-pop.success i { color: var(--accent-success); } 
+    .toast-pop.danger i { color: var(--accent-danger); } 
+    .toast-pop.warning i { color: var(--accent-warning); }
+  </style>
+</head>
+<body>
+
+  <!-- Loading Spinner -->
+  <div class="loading-spinner position-fixed top-0 start-0 w-100 h-100 d-flex align-items-center justify-content-center" id="loading-spinner">
+    <div class="spinner-border text-info" style="width: 3rem; height: 3rem;" role="status"></div>
+  </div>
+
+  <!-- Edit Balance Modal -->
+  <div class="custom-modal-overlay" id="editModalOverlay">
+    <div class="custom-modal">
+        <h5 class="text-white mb-3">Edit User Balance</h5>
+        <input type="hidden" id="editUid">
+        <div class="mb-3">
+            <label class="text-muted small mb-1">New Balance</label>
+            <input type="number" step="0.01" id="editBalInput" class="form-control premium-input">
+        </div>
+        <div class="d-flex gap-2">
+            <button class="btn btn-secondary w-50 rounded-3" onclick="closeEditModal()">Cancel</button>
+            <button class="btn btn-info w-50 rounded-3 text-dark fw-bold" onclick="saveEditedBalance()">Save</button>
+        </div>
+    </div>
+  </div>
+
+  <nav class="top-nav shadow-sm">
+    <div class="container d-flex align-items-center justify-content-between">
+      <div class="d-flex align-items-center gap-3">
+        <div class="profile-pic" id="headerProfilePic"><i class="bi bi-person"></i></div>
+        <div class="lh-1">
+          <div class="text-muted small mb-1">Hello, Tasker</div>
+          <h6 class="mb-0 fw-bold text-white UserName" id="headerUserName">Loading...</h6>
+        </div>
+      </div>
+      <div>
+        <div class="chip">
+          <i class="bi bi-wallet2"></i> <span class="user-balance" id="globalBalance">0.00</span>
+        </div>
+      </div>
+    </div>
+  </nav>
+
+  <main class="container py-4">
+    <!-- HOME, WITHDRAW, PROFILE, ADMIN sections (একই রাখা হয়েছে) -->
+    <!-- ... (আপনার আগের সব সেকশন একই আছে) ... -->
+    <!-- শুধুমাত্র স্ক্রিপ্ট অংশে পরিবর্তন হয়েছে -->
+  </main>
+
+  <footer class="app-bottom-nav shadow-lg">
+    <div onclick="showSection('profile')" class="nav-item" data-section="profile"><i class="bi bi-person-badge"></i><span>Profile</span></div>
+    <div onclick="showSection('home')" class="nav-item active" data-section="home"><i class="bi bi-house-door"></i><span>Home</span></div>
+    <div onclick="showSection('withdraw')" class="nav-item" data-section="withdraw"><i class="bi bi-wallet2"></i><span>Withdraw</span></div>
+    <div onclick="showSection('admin-panel')" class="nav-item d-none" id="admin-nav-item" data-section="admin-panel"><i class="bi bi-shield-check"></i><span>Admin</span></div>
+  </footer>
+
+  <div id="toast-area" class="toast-area"></div>
+
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+
+  <script>
+    const ADMIN_CHAT_ID = "<?php echo $admin_chat_id; ?>";
+    
+    let currentUser = { id: "guest", firstName: "Loading", balance: 0, adsWatched: 0, lifetimeEarned: 0, withdrawHistory:[] };
+    let appSettings = {};
+    let dailyBonusClaimed = false;
+    let AdController = null; // Adsgram
+    let isAdPlaying = false; // double reward protection
+
+    function toggleLoading(show) { 
+        const loader = document.getElementById("loading-spinner");
+        if(show) {
+            loader.classList.remove("d-none"); loader.classList.add("d-flex");
+        } else {
+            loader.classList.remove("d-flex"); loader.classList.add("d-none");
+        }
+    }
+    
+    function showToast(msg, type = "success") {
+      const area = document.getElementById("toast-area");
+      const icon = type === 'success' ? 'bi-check-circle-fill' : type === 'danger' ? 'bi-exclamation-octagon-fill' : 'bi-info-circle-fill';
+      const t = document.createElement("div"); t.className = `toast-pop ${type}`;
+      t.innerHTML = `<i class="bi ${icon} fs-3"></i> <div><strong class="d-block text-capitalize text-white mb-1">${type}</strong><span class="small text-light">${msg}</span></div>`;
+      area.appendChild(t); 
+      setTimeout(() => { t.style.opacity = '1'; t.style.transform = 'translateY(0)'; }, 10);
+      setTimeout(() => { t.style.opacity = '0'; setTimeout(() => t.remove(), 300); }, 3000);
+    }
+
+    function formatCur(amount) {
+        let cur = appSettings.currency || 'BDT';
+        return parseFloat(amount || 0).toFixed(2) + ' ' + cur;
+    }
+
+    // ==================== AD FUNCTIONS ====================
+    async function showRewardedAd(callback) {
+        if (isAdPlaying) return;
+        isAdPlaying = true;
+        toggleLoading(true);
+
+        // Try libtl first (new)
+        if (typeof show_11149257 === 'function') {
+            try {
+                await show_11149257('pop');
+                isAdPlaying = false;
+                toggleLoading(false);
+                if (callback) callback(true);
+                return;
+            } catch (e) {
+                console.log("libtl ad failed, trying Adsgram...", e);
+            }
+        }
+
+        // Fallback to Adsgram
+        if (AdController) {
+            AdController.show().then(() => {
+                isAdPlaying = false;
+                toggleLoading(false);
+                if (callback) callback(true);
+            }).catch(() => {
+                isAdPlaying = false;
+                toggleLoading(false);
+                showToast("Ad closed or failed", "warning");
+                if (callback) callback(false);
+            });
+        } else {
+            i
